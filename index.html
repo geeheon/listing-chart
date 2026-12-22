@@ -82,8 +82,11 @@ async function fetchKlines(interval, limit, startMs, coin) {
   const SYM = (coin || COINS[cur]).sym, EX = (coin || COINS[cur]).ex;
   const conv = k => ({t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5]});
   if (EX === 'bybit') {
+    limit = Math.min(limit, 1000);
+    // Bybit doesn't document which candles a start-only request returns, so always bound it
+    const endMs = startMs + limit * IV_SEC[interval] * 1000 - 1;
     const url = `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(SYM)}` +
-                `&interval=${BYBIT_IV[interval]}&limit=${Math.min(limit, 1000)}` + (startMs ? `&start=${startMs}` : '');
+                `&interval=${BYBIT_IV[interval]}&limit=${limit}` + (startMs ? `&start=${startMs}&end=${endMs}` : '');
     const d = await (await fetch(url)).json();
     if (d.retCode !== 0) throw new Error(d.retMsg || 'Bybit error');
     return d.result.list.map(conv).sort((a, b) => a.t - b.t);   // Bybit returns newest first
@@ -95,17 +98,67 @@ async function fetchKlines(interval, limit, startMs, coin) {
   return d.map(conv);
 }
 
-// Same maths as compute_pump_stats() in A11_charts.py: reference = close of the
-// last full 1m candle before the announcement minute.
-function computeStats(rows, announceMs) {
-  const annMin = Math.floor(announceMs / 60000) * 60000;
-  const before = rows.filter(k => k.t < annMin), after = rows.filter(k => k.t >= annMin);
+const MIN = 60000, HOUR = 3600000;
+const ANN = Math.floor(T / MIN) * MIN;                          // announcement minute
+const HOURLY_FROM = Math.ceil(ANN / HOUR) * HOUR + 12 * HOUR;   // 1m candles before this, 1h candles after
+
+// Reference = close of the last full 1m candle before the announcement minute, or the
+// first open if there is none (same as compute_pump_stats() in A11_charts.py).
+function refPrice(rows) {
+  const before = rows.filter(k => k.t < ANN), after = rows.filter(k => k.t >= ANN);
   if (!after.length) return null;
-  const ref = before.length ? before[before.length - 1].c : after[0].o;
-  const high = after.reduce((a, b) => b.h > a.h ? b : a), low = after.reduce((a, b) => b.l < a.l ? b : a);
-  const last = after[after.length - 1].c, pct = x => ref ? (x / ref - 1) * 100 : 0;
-  return {ref, high: high.h, high_pct: pct(high.h), high_t: high.t, low: low.l, low_pct: pct(low.l),
-          last, last_pct: pct(last), minutes: after.length};
+  return before.length ? before[before.length - 1].c : after[0].o;
+}
+
+const higher = (a, k) => !a || k.h > a.h ? k : a, lower = (a, k) => !a || k.l < a.l ? k : a;
+
+// High/low since the announcement, same result as scanning every 1m candle. Finished candles
+// are folded into coin.st once; each refresh only refetches from the newest (unfinished) one.
+// Header and tabs share the result; one update per coin runs at a time.
+function pumpStats(coin) {
+  return coin.pending = coin.pending || updateStats(coin).finally(() => { coin.pending = null; });
+}
+
+async function updateStats(coin) {
+  const st = coin.st || (coin.st = {iv: '1m', next: ANN - MIN, ref: null, hi: null, lo: null, open: null, last: 0});
+  const fold = k => { if (k.t >= ANN) { st.hi = higher(st.hi, k); st.lo = lower(st.lo, k); } };
+  const max = coin.ex === 'bybit' ? 1000 : 1500;
+  for (let page = 0; page < 40; page++) {
+    const step = IV_SEC[st.iv] * 1000, from = st.next;
+    const until = st.iv === '1m' ? Math.min(Date.now(), HOURLY_FROM) : Date.now();
+    const limit = Math.min(max, Math.max(5, Math.ceil((until - from) / step) + 3));
+    const got = await fetchKlines(st.iv, limit, from, coin);
+    const rows = got.filter(k => k.t >= from), newest = rows[rows.length - 1];
+    if (newest) st.last = newest.c;
+    const toHourly = st.iv === '1m' && (newest ? newest.t : Date.now()) >= HOURLY_FROM;
+    const use = toHourly ? rows.filter(k => k.t < HOURLY_FROM) : rows;
+    if (st.ref === null) st.ref = refPrice(use);
+    if (toHourly) {
+      use.forEach(fold);
+      st.iv = '1h'; st.next = HOURLY_FROM; st.open = null;
+      continue;
+    }
+    const reachesNow = from + limit * step > Date.now();
+    if (newest) { use.slice(0, -1).forEach(fold); st.open = newest; st.next = newest.t; }
+    else if (!reachesNow) st.next = from + limit * step;    // perp not launched yet in this window
+    if ((reachesNow && got.length < limit) || st.next === from) break;
+  }
+  if (st.ref === null) return null;
+  const live = st.open && st.open.t >= ANN ? [st.open] : [];
+  const hi = live.reduce(higher, st.hi), lo = live.reduce(lower, st.lo);
+  // An hourly candle only gives the hour of the high: look up the minute once per new high
+  let highT = hi.t;
+  if (hi.t >= HOURLY_FROM) {
+    const key = hi.t + '|' + hi.h;
+    if (st.minuteKey !== key) {
+      const m = await fetchKlines('1m', 60, hi.t, coin).catch(() => []);
+      if (m.length) { st.minuteKey = key; st.minuteT = m.reduce(higher, null).t; }
+    }
+    if (st.minuteKey === key) highT = st.minuteT;
+  }
+  const pct = x => st.ref ? (x / st.ref - 1) * 100 : 0;
+  return {ref: st.ref, high: hi.h, high_pct: pct(hi.h), high_t: highT, low: lo.l, low_pct: pct(lo.l),
+          last: st.last, last_pct: pct(st.last)};
 }
 
 const toBar = k => ({time: k.t / 1000 + TZ, open: k.o, high: k.h, low: k.l, close: k.c});
@@ -173,34 +226,21 @@ async function stats() {
   if (!T || !VALID) { document.getElementById('stats').innerHTML = '<span>No announcement time</span>'; return; }
   const g = gen;
   try {
-    // High/low from 1m candles, paged: 5 x 1500 (Binance, ~5 days) or 5 x 1000 (Bybit, ~3.5 days)
-    const page = EX === 'bybit' ? 1000 : 1500;
-    let start = Math.floor(T / 60000) * 60000 - 60000, rows = [];
-    for (let p = 0; p < 5; p++) {
-      const batch = await fetchKlines('1m', page, start);
-      rows = rows.concat(batch.filter(k => !rows.length || k.t > rows[rows.length - 1].t));
-      if (batch.length < page) break;
-      start = batch[batch.length - 1].t + 60000;
-    }
-    const s = computeStats(rows, T);
-    const coveredToEnd = rows.length && rows[rows.length - 1].t >= Date.now() - 180000;
-    if (s) {   // "Now" is always the live price, even beyond the paged window
-      const live = await fetchKlines('1m', 1);
-      if (live.length) { s.last = live[live.length - 1].c; s.last_pct = s.ref ? (s.last / s.ref - 1) * 100 : 0; }
-    }
+    const s = await pumpStats(COINS[cur]);
     if (g !== gen) return;
-    const when = new Date(T).toLocaleString([], {hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short'});
+    const full = t => new Date(t).toLocaleString([], {hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short'});
+    const when = full(T);
     if (!s) { document.getElementById('stats').innerHTML = `<span>Announced ${when} - no candles yet</span>`; return; }
     if (refLine) candles.removePriceLine(refLine);
     refLine = candles.createPriceLine({price: s.ref, color: '#d29922', lineWidth: 1, lineStyle: 2, title: 'pre'});
-    const ht = new Date(s.high_t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+    const sameDay = new Date(s.high_t).toDateString() === new Date(T).toDateString();
+    const ht = sameDay ? new Date(s.high_t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : full(s.high_t);
     document.getElementById('stats').innerHTML =
       `<span>Announced <b>${when}</b></span>` +
       `<span>Pre <b>$${fmt(s.ref)}</b></span>` +
       `<span>High <b class="${pctCls(s.high_pct)}">$${fmt(s.high)} (${s.high_pct >= 0 ? '+' : ''}${s.high_pct.toFixed(1)}%)</b> @ ${ht}</span>` +
       `<span>Low <b class="${pctCls(s.low_pct)}">${s.low_pct >= 0 ? '+' : ''}${s.low_pct.toFixed(1)}%</b></span>` +
-      `<span>Now <b class="${pctCls(s.last_pct)}">$${fmt(s.last)} (${s.last_pct >= 0 ? '+' : ''}${s.last_pct.toFixed(1)}%)</b></span>` +
-      (coveredToEnd ? '' : `<span>(high/low cover the first ${(s.minutes / 1440).toFixed(1)} days)</span>`);
+      `<span>Now <b class="${pctCls(s.last_pct)}">$${fmt(s.last)} (${s.last_pct >= 0 ? '+' : ''}${s.last_pct.toFixed(1)}%)</b></span>`;
   } catch (e) { document.getElementById('stats').innerHTML = '<span>Stats unavailable</span>'; }
 }
 
@@ -213,19 +253,13 @@ Object.keys(IV_SEC).forEach(k => {
 });
 
 // Tabs (only shown for multi-coin listings): live % vs each coin's pre-announcement price
-const refCache = {};
 async function tabPcts() {
   if (COINS.length < 2 || !T) return;
   await Promise.all(COINS.map(async (c, i) => {
     try {
-      if (!refCache[i]) {   // no candles yet (new listing): leave unset so the next round retries
-        const s = computeStats(await fetchKlines('1m', 3, Math.floor(T / 60000) * 60000 - 60000, c), T);
-        if (s) refCache[i] = s.ref;
-      }
-      const live = await fetchKlines('1m', 1, null, c);
-      const el = document.getElementById('tp' + i);
-      if (refCache[i] && live.length && el) {
-        const p = (live[live.length - 1].c / refCache[i] - 1) * 100;
+      const s = await pumpStats(c), el = document.getElementById('tp' + i);
+      if (s && el) {
+        const p = s.last_pct;
         el.textContent = (p >= 0 ? '+' : '') + p.toFixed(1) + '%';
         el.className = 'tp ' + pctCls(p);
       }
