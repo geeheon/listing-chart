@@ -4,7 +4,11 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Listing Chart</title>
-<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<script src="lightweight-charts-4.1.3.js"></script>
+<script>
+// Same file from unpkg if the local copy is missing (e.g. index.html was moved on its own)
+if (!window.LightweightCharts) document.write('<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js" integrity="sha384-JZigAjwiaZtkUbA44CWkPaT3iBb/mU5pO6QOANp+OqHd4q+1+7MG1kzp2OOP9ZfP" crossorigin="anonymous"></scr' + 'ipt>');
+</script>
 <style>
 :root{--bg:#0d1117;--bg2:#161b22;--border:#30363d;--t1:#e6edf3;--t2:#8b949e;--accent:#58a6ff;--green:#2ea043;--red:#f85149;--yellow:#d29922;--mono:'SF Mono','Cascadia Code',Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,sans-serif}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -60,6 +64,10 @@ let loadGen = 0;                            // bumped by every load() so stale c
 let loading = false, loaded = false, retryAt = 0, shownIv = '';
 
 const el = document.getElementById('chart');
+if (!window.LightweightCharts) {
+  document.getElementById('stats').textContent = '';
+  document.getElementById('err').textContent = 'Chart library could not be loaded - reload the page to try again';
+}
 const chart = LightweightCharts.createChart(el, {
   layout: {background: {color: '#0d1117'}, textColor: '#8b949e'},
   grid: {vertLines: {color: '#1c2333'}, horzLines: {color: '#1c2333'}},
@@ -133,7 +141,10 @@ async function updateStats(coin) {
     if (newest) st.last = newest.c;
     const toHourly = st.iv === '1m' && (newest ? newest.t : Date.now()) >= HOURLY_FROM;
     const use = toHourly ? rows.filter(k => k.t < HOURLY_FROM) : rows;
-    if (st.ref === null) st.ref = refPrice(use);
+    if (st.ref === null) {
+      st.ref = refPrice(use);
+      st.late = !use.some(k => k.t < ANN);   // no trading before the announcement
+    }
     if (toHourly) {
       use.forEach(fold);
       st.iv = '1h'; st.next = HOURLY_FROM; st.open = null;
@@ -158,15 +169,30 @@ async function updateStats(coin) {
     if (st.minuteKey === key) highT = st.minuteT;
   }
   const pct = x => st.ref ? (x / st.ref - 1) * 100 : 0;
-  return {ref: st.ref, high: hi.h, high_pct: pct(hi.h), high_t: highT, low: lo.l, low_pct: pct(lo.l),
+  return {ref: st.ref, late: st.late, high: hi.h, high_pct: pct(hi.h), high_t: highT, low: lo.l, low_pct: pct(lo.l),
           last: st.last, last_pct: pct(st.last)};
 }
 
 const toBar = k => ({time: k.t / 1000 + TZ, open: k.o, high: k.h, low: k.l, close: k.c});
 const toVol = k => ({time: k.t / 1000 + TZ, value: k.v, color: k.c >= k.o ? 'rgba(46,160,67,.5)' : 'rgba(248,81,73,.5)'});
-// 6 significant digits; trailing zeros are only dropped after a decimal point (100000 stays 100000)
-const fmt = p => Math.abs(p) >= 1e5 ? Number(p).toFixed(0)
-  : Number(p).toPrecision(6).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+// Decimal places a number needs: 0.0125 -> 4, 1e-7 -> 7, 100 -> 0
+const decimals = x => {
+  const [m, e] = String(x).split('e');
+  return Math.max(0, (m.split('.')[1] || '').length - (e || 0));
+};
+// 6 significant digits, but never rounding away whole-number digits
+const fmt = p => {
+  const x = Math.abs(p) >= 1e5 ? Math.round(p) : Number(Number(p).toPrecision(6));
+  return x.toFixed(decimals(x));
+};
+// Price axis: as many decimals as this coin's prices use. Only grows until another coin is selected.
+let precision = -1;
+function fitPrecision(rows) {
+  const need = Math.min(12, rows.reduce((n, k) => Math.max(n, decimals(k.o), decimals(k.h), decimals(k.l), decimals(k.c)), 0));
+  if (need <= precision) return;
+  precision = need;
+  candles.applyOptions({priceFormat: {type: 'price', precision, minMove: Number('1e-' + precision)}});
+}
 const pctCls = p => p >= 0 ? 'pos' : 'neg';
 
 function marker() {
@@ -186,6 +212,7 @@ async function load(refresh) {
   try {
     const rows = await fetchKlines(iv, BARS);
     if (g !== loadGen) return;
+    fitPrecision(rows);
     candles.setData(rows.map(toBar));
     volume.setData(rows.map(toVol));
     firstTime = rows.length ? rows[0].t : 0;
@@ -225,6 +252,7 @@ async function poll() {
     const newest = rows[rows.length - 1];
     if (newest.t <= lastTime && wsAt >= started) return;    // the stream was faster
     const prev = lastTime;
+    fitPrecision(rows);
     rows.filter(k => k.t >= lastTime).forEach(k => {
       candles.update(toBar(k)); volume.update(toVol(k)); lastTime = k.t;
     });
@@ -268,6 +296,7 @@ function onCandle(k) {
     return;
   }
   wsAt = Date.now(); wsTries = 0;
+  fitPrecision([k]);
   candles.update(toBar(k)); volume.update(toVol(k));
   onPrice(k.c);
 }
@@ -304,7 +333,7 @@ async function stats() {
     if (!s) { document.getElementById('stats').innerHTML = `<span>Announced ${fullTime(T)} - no candles yet</span>`; return; }
     COINS[cur].view = s;
     if (refLine) candles.removePriceLine(refLine);
-    refLine = candles.createPriceLine({price: s.ref, color: '#d29922', lineWidth: 1, lineStyle: 2, title: 'pre'});
+    refLine = candles.createPriceLine({price: s.ref, color: '#d29922', lineWidth: 1, lineStyle: 2, title: s.late ? 'first open' : 'pre'});
     if (Date.now() - freshAt < 5000) showPrice(price);   // the chart already has a newer price
     else onPrice(s.last);
   } catch (e) {   // keep earlier figures on screen; the header shows how old they are
@@ -318,7 +347,7 @@ function renderStats(s) {
   const ht = sameDay ? new Date(s.high_t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : fullTime(s.high_t);
   document.getElementById('stats').innerHTML =
     `<span>Announced <b>${fullTime(T)}</b></span>` +
-    `<span>Pre <b>$${fmt(s.ref)}</b></span>` +
+    `<span>${s.late ? 'First open' : 'Pre'} <b>$${fmt(s.ref)}</b></span>` +
     `<span>High <b class="${pctCls(s.high_pct)}">$${fmt(s.high)} (${s.high_pct >= 0 ? '+' : ''}${s.high_pct.toFixed(1)}%)</b> @ ${ht}</span>` +
     `<span>Low <b class="${pctCls(s.low_pct)}">${s.low_pct >= 0 ? '+' : ''}${s.low_pct.toFixed(1)}%</b></span>` +
     `<span>Now <b class="${pctCls(s.last_pct)}">$${fmt(s.last)} (${s.last_pct >= 0 ? '+' : ''}${s.last_pct.toFixed(1)}%)</b></span>`;
@@ -361,7 +390,7 @@ function selectCoin(i) {
   candles.setMarkers([]); candles.setData([]); volume.setData([]);
   document.getElementById('stats').innerHTML = '<span>Loading…</span>';
   firstTime = lastTime = 0; shownIv = '';
-  price = freshAt = 0; wsTries = 0; showAge();
+  price = freshAt = 0; wsTries = 0; precision = -1; showAge();
   c.view = null;
   load(); stats(); openStream();
 }
