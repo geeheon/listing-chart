@@ -44,15 +44,19 @@ const okCoin = c => /^[\p{L}\p{N}]{1,30}USDT$/u.test(c.sym) && (c.ex === 'binanc
 const COINS = (q.get('c')
   ? q.get('c').split(',').map(x => { const [sym, ex, name] = x.split('~'); return {sym: sym || '', ex: ex || 'binance', name: name || ''}; })
   : [{sym: q.get('s') || '', ex: q.get('ex') || 'binance', name: q.get('n') || ''}]
-).map(c => ({...c, name: c.name || c.sym.replace(/USDT$/, '')})).filter(okCoin).slice(0, 12);
+).map((c, idx) => ({...c, idx, name: c.name || c.sym.replace(/USDT$/, '')})).filter(okCoin).slice(0, 12);
 let cur = 0, gen = 0;                       // gen: bumped on tab switch so stale responses are dropped
 let SYM = '', EX = 'binance', NAME = '';
 const VALID = COINS.length > 0;
 const IV_SEC = {'1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600,
                 '2h': 7200, '4h': 14400, '12h': 43200, '1d': 86400};
 const TZ = -new Date().getTimezoneOffset() * 60;   // show local time on the axis
-let iv = '1m', lastTime = 0;
-
+const BARS = 1000, LEAD = 60;                // candles per load / candles shown before the announcement
+// Start on the smallest interval whose BARS candles still reach back to the announcement
+let iv = !T ? '1m' : Object.keys(IV_SEC).find(k => (Date.now() - T) / 1000 / IV_SEC[k] <= BARS - LEAD) || '1d';
+let firstTime = 0, lastTime = 0;            // open time (ms) of the first/last candle on the chart
+let loadGen = 0;                            // bumped by every load() so stale chart responses are dropped
+let loading = false, loaded = false, retryAt = 0, shownIv = '';
 
 const el = document.getElementById('chart');
 const chart = LightweightCharts.createChart(el, {
@@ -106,43 +110,62 @@ function computeStats(rows, announceMs) {
 
 const toBar = k => ({time: k.t / 1000 + TZ, open: k.o, high: k.h, low: k.l, close: k.c});
 const toVol = k => ({time: k.t / 1000 + TZ, value: k.v, color: k.c >= k.o ? 'rgba(46,160,67,.5)' : 'rgba(248,81,73,.5)'});
-const fmt = p => Number(p).toPrecision(6).replace(/\.?0+$/, '');
+// 6 significant digits; trailing zeros are only dropped after a decimal point (100000 stays 100000)
+const fmt = p => Math.abs(p) >= 1e5 ? Number(p).toFixed(0)
+  : Number(p).toPrecision(6).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
 const pctCls = p => p >= 0 ? 'pos' : 'neg';
 
 function marker() {
-  if (!T) return;
-  const s = IV_SEC[iv];
-  candles.setMarkers([{time: Math.floor(T / 1000 / s) * s + TZ, position: 'aboveBar', color: '#d29922',
-                       shape: 'arrowDown', text: 'Announcement'}]);
+  const s = IV_SEC[iv] * 1000, t = Math.floor(T / s) * s;
+  // Outside the loaded candles the library would pin the arrow to the nearest one, so hide it instead
+  const show = T && t >= firstTime && t <= lastTime;
+  candles.setMarkers(show ? [{time: t / 1000 + TZ, position: 'aboveBar', color: '#d29922',
+                              shape: 'arrowDown', text: 'Announcement'}] : []);
 }
 
-async function load() {
-  document.getElementById('err').textContent = '';
-  if (!VALID) { document.getElementById('err').textContent = 'Invalid chart link'; return; }
-  const g = gen;
+// refresh: refill the current chart (keeps the user's zoom)
+async function load(refresh) {
+  const err = document.getElementById('err');
+  if (!VALID) { err.textContent = 'Invalid chart link'; return; }
+  const g = ++loadGen;
+  loading = true; loaded = false;
   try {
-    const rows = await fetchKlines(iv, 1000);
-    if (g !== gen) return;
+    const rows = await fetchKlines(iv, BARS);
+    if (g !== loadGen) return;
     candles.setData(rows.map(toBar));
     volume.setData(rows.map(toVol));
+    firstTime = rows.length ? rows[0].t : 0;
     lastTime = rows.length ? rows[rows.length - 1].t : 0;
+    loaded = true; shownIv = iv; err.textContent = '';
     marker();
-    // Zoom to ~60 bars before the announcement through now
+    if (refresh) return;
+    // Zoom to LEAD bars before the announcement through now
     const annMs = Math.floor(T / 1000 / IV_SEC[iv]) * IV_SEC[iv] * 1000;
     const idx = T ? rows.findIndex(k => k.t >= annMs) : -1;
-    if (idx >= 0) chart.timeScale().setVisibleLogicalRange({from: Math.max(0, idx - 60), to: rows.length + 3});
+    if (idx >= 0) chart.timeScale().setVisibleLogicalRange({from: Math.max(0, idx - LEAD), to: rows.length + 3});
     else chart.timeScale().fitContent();
-  } catch (e) { document.getElementById('err').textContent = 'Chart load failed: ' + e.message; }
+  } catch (e) {
+    if (g !== loadGen) return;
+    err.textContent = 'Chart load failed: ' + e.message + ' (retrying)';
+    retryAt = Date.now() + 5000;
+    // Never leave another interval's candles under the newly selected button
+    if (shownIv !== iv) { candles.setMarkers([]); candles.setData([]); volume.setData([]); shownIv = ''; }
+  } finally { if (g === loadGen) loading = false; }
 }
 
 async function tick() {
-  if (!VALID) return;
+  if (!VALID || loading) return;
+  if (!loaded) { if (Date.now() >= retryAt) load(shownIv === iv); return; }
   try {
-    const g = gen, rows = await fetchKlines(iv, 2);
-    if (g !== gen) return;
+    const g = loadGen, rows = await fetchKlines(iv, 2);
+    if (g !== loadGen || !rows.length) return;
+    // Our last candle is no longer among the newest two (sleep, background tab): refill the gap
+    if (rows[0].t > lastTime) { load(lastTime > 0); return; }
+    const prev = lastTime;
     rows.filter(k => k.t >= lastTime).forEach(k => {
       candles.update(toBar(k)); volume.update(toVol(k)); lastTime = k.t;
     });
+    if (lastTime !== prev) marker();
   } catch (e) {}
 }
 
@@ -195,9 +218,9 @@ async function tabPcts() {
   if (COINS.length < 2 || !T) return;
   await Promise.all(COINS.map(async (c, i) => {
     try {
-      if (refCache[i] === undefined) {
+      if (!refCache[i]) {   // no candles yet (new listing): leave unset so the next round retries
         const s = computeStats(await fetchKlines('1m', 3, Math.floor(T / 60000) * 60000 - 60000, c), T);
-        refCache[i] = s ? s.ref : null;
+        if (s) refCache[i] = s.ref;
       }
       const live = await fetchKlines('1m', 1, null, c);
       const el = document.getElementById('tp' + i);
@@ -221,7 +244,7 @@ function selectCoin(i) {
   if (refLine) { candles.removePriceLine(refLine); refLine = null; }
   candles.setMarkers([]); candles.setData([]); volume.setData([]);
   document.getElementById('stats').innerHTML = '<span>Loading…</span>';
-  lastTime = 0;
+  firstTime = lastTime = 0; shownIv = '';
   load(); stats();
 }
 
@@ -239,11 +262,14 @@ if (COINS.length > 1) {
 }
 
 if (VALID) {
-  selectCoin(Math.min(Math.max(parseInt(q.get('i') || '0', 10) || 0, 0), COINS.length - 1));
+  // i= counts coins as written in the link, including any that were filtered out
+  const want = parseInt(q.get('i') || '0', 10) || 0;
+  selectCoin(Math.max(0, COINS.findIndex(c => c.idx === want)));
   tabPcts();
   setInterval(tick, 3000);
   setInterval(stats, 15000);
   setInterval(tabPcts, 15000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 } else {
   document.getElementById('err').textContent = 'Invalid chart link';
   document.getElementById('stats').innerHTML = '<span>No chart</span>';
