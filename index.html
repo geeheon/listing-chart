@@ -17,6 +17,7 @@ body{display:flex;flex-direction:column}
 .iv.on{color:var(--accent);border-color:var(--accent)}
 .stats{display:flex;gap:14px;flex-wrap:wrap;padding:8px 12px;font:12px var(--mono);border-bottom:1px solid var(--border)}
 .stats span{color:var(--t2)}.stats b{color:var(--t1);font-weight:600}
+.warn{color:var(--yellow)!important}
 .pos{color:var(--green)!important}.neg{color:var(--red)!important}
 #chart{flex:1;min-height:300px}
 .err{padding:12px;color:var(--red);font-size:12px}
@@ -30,7 +31,7 @@ body{display:flex;flex-direction:column}
 <body>
 <div class="tabs" id="tabs"></div>
 <div class="hdr">
-  <div><span class="sym" id="sym"></span><span class="ex" id="ex"></span></div>
+  <div><span class="sym" id="sym"></span><span class="ex" id="ex"></span><span class="ex" id="live"></span></div>
   <div class="ivs" id="ivs"></div>
 </div>
 <div class="stats" id="stats"><span>Loading…</span></div>
@@ -191,6 +192,7 @@ async function load(refresh) {
     lastTime = rows.length ? rows[rows.length - 1].t : 0;
     loaded = true; shownIv = iv; err.textContent = '';
     marker();
+    if (rows.length) onPrice(rows[rows.length - 1].c);
     if (refresh) return;
     // Zoom to LEAD bars before the announcement through now
     const annMs = Math.floor(T / 1000 / IV_SEC[iv]) * IV_SEC[iv] * 1000;
@@ -206,20 +208,91 @@ async function load(refresh) {
   } finally { if (g === loadGen) loading = false; }
 }
 
-async function tick() {
+// Fallback polling: runs every 3s, but only fetches while the live stream is quiet
+function tick() {
   if (!VALID || loading) return;
   if (!loaded) { if (Date.now() >= retryAt) load(shownIv === iv); return; }
+  if (Date.now() - wsAt >= 5000) poll();
+}
+
+async function poll() {
+  pollAt = Date.now();
   try {
-    const g = loadGen, rows = await fetchKlines(iv, 2);
+    const started = pollAt, g = loadGen, rows = await fetchKlines(iv, 2);
     if (g !== loadGen || !rows.length) return;
     // Our last candle is no longer among the newest two (sleep, background tab): refill the gap
     if (rows[0].t > lastTime) { load(lastTime > 0); return; }
+    const newest = rows[rows.length - 1];
+    if (newest.t <= lastTime && wsAt >= started) return;    // the stream was faster
     const prev = lastTime;
     rows.filter(k => k.t >= lastTime).forEach(k => {
       candles.update(toBar(k)); volume.update(toVol(k)); lastTime = k.t;
     });
     if (lastTime !== prev) marker();
+    onPrice(newest.c);
   } catch (e) {}
+}
+
+// Live candles over WebSocket for the coin and interval on screen
+let ws = null, wsAt = 0, wsOpened = 0, wsTries = 0, wsTimer = 0, pollAt = 0;
+function openStream() {
+  clearTimeout(wsTimer);
+  const old = ws, {sym, ex} = COINS[cur], myIv = iv;
+  ws = null; wsAt = 0; wsOpened = Date.now();
+  if (old) old.close();
+  const topic = `kline.${BYBIT_IV[myIv]}.${sym}`;
+  const s = ws = new WebSocket(ex === 'bybit' ? 'wss://stream.bybit.com/v5/public/linear'
+    : `wss://fstream.binance.com/market/stream?streams=${encodeURIComponent(sym.toLowerCase())}@kline_${myIv}`);
+  if (ex === 'bybit') s.onopen = () => s.send(JSON.stringify({op: 'subscribe', args: [topic]}));
+  s.onmessage = e => {
+    if (s !== ws) return;
+    let m; try { m = JSON.parse(e.data); } catch (err) { return; }
+    if (ex === 'bybit') {
+      if (m.topic === topic) m.data.forEach(k => onCandle({t: +k.start, o: +k.open, h: +k.high, l: +k.low, c: +k.close, v: +k.volume}));
+    } else {
+      const k = (m.data || m).k;
+      if (k && k.s === sym && k.i === myIv) onCandle({t: +k.t, o: +k.o, h: +k.h, l: +k.l, c: +k.c, v: +k.v});
+    }
+  };
+  s.onclose = () => {   // also fires when the connection could not be opened
+    if (s !== ws) return;
+    ws = null; wsAt = 0;
+    wsTimer = setTimeout(openStream, Math.min(30000, 1000 * 2 ** wsTries++));
+  };
+}
+
+function onCandle(k) {
+  if (!loaded || k.t < lastTime) return;
+  if (k.t > lastTime) {   // new candle: fetch it with the final version of the previous one
+    if (Date.now() - pollAt >= 2000) poll();
+    return;
+  }
+  wsAt = Date.now(); wsTries = 0;
+  candles.update(toBar(k)); volume.update(toVol(k));
+  onPrice(k.c);
+}
+
+// Newest price from the stream or a poll: keeps "Now", a new high/low and the tab current
+let price = 0, freshAt = 0;
+function onPrice(p) {
+  price = p; freshAt = Date.now();
+  showAge(); showPrice(p);
+}
+function showPrice(p) {
+  const s = COINS[cur].view;
+  if (!s) return;
+  const pct = s.ref ? (p / s.ref - 1) * 100 : 0;
+  s.last = p; s.last_pct = pct;
+  if (p > s.high) { s.high = p; s.high_pct = pct; s.high_t = Date.now(); }
+  if (p < s.low) { s.low = p; s.low_pct = pct; }
+  renderStats(s); setTab(cur, pct);
+}
+
+function showAge() {
+  const el = document.getElementById('live'), sec = Math.max(0, Math.floor((Date.now() - freshAt) / 1000));
+  el.className = 'ex ' + (!freshAt ? '' : sec < 10 ? 'pos' : sec < 60 ? 'warn' : 'neg');
+  el.textContent = !freshAt ? 'Connecting…' : sec < 10 ? '● Live'
+    : 'Updated ' + (sec < 60 ? sec + 's' : sec < 3600 ? Math.floor(sec / 60) + 'm' : Math.floor(sec / 3600) + 'h') + ' ago';
 }
 
 async function stats() {
@@ -228,41 +301,50 @@ async function stats() {
   try {
     const s = await pumpStats(COINS[cur]);
     if (g !== gen) return;
-    const full = t => new Date(t).toLocaleString([], {hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short'});
-    const when = full(T);
-    if (!s) { document.getElementById('stats').innerHTML = `<span>Announced ${when} - no candles yet</span>`; return; }
+    if (!s) { document.getElementById('stats').innerHTML = `<span>Announced ${fullTime(T)} - no candles yet</span>`; return; }
+    COINS[cur].view = s;
     if (refLine) candles.removePriceLine(refLine);
     refLine = candles.createPriceLine({price: s.ref, color: '#d29922', lineWidth: 1, lineStyle: 2, title: 'pre'});
-    const sameDay = new Date(s.high_t).toDateString() === new Date(T).toDateString();
-    const ht = sameDay ? new Date(s.high_t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : full(s.high_t);
-    document.getElementById('stats').innerHTML =
-      `<span>Announced <b>${when}</b></span>` +
-      `<span>Pre <b>$${fmt(s.ref)}</b></span>` +
-      `<span>High <b class="${pctCls(s.high_pct)}">$${fmt(s.high)} (${s.high_pct >= 0 ? '+' : ''}${s.high_pct.toFixed(1)}%)</b> @ ${ht}</span>` +
-      `<span>Low <b class="${pctCls(s.low_pct)}">${s.low_pct >= 0 ? '+' : ''}${s.low_pct.toFixed(1)}%</b></span>` +
-      `<span>Now <b class="${pctCls(s.last_pct)}">$${fmt(s.last)} (${s.last_pct >= 0 ? '+' : ''}${s.last_pct.toFixed(1)}%)</b></span>`;
-  } catch (e) { document.getElementById('stats').innerHTML = '<span>Stats unavailable</span>'; }
+    if (Date.now() - freshAt < 5000) showPrice(price);   // the chart already has a newer price
+    else onPrice(s.last);
+  } catch (e) {   // keep earlier figures on screen; the header shows how old they are
+    if (g === gen && !COINS[cur].view) document.getElementById('stats').innerHTML = '<span>Stats unavailable</span>';
+  }
+}
+
+const fullTime = t => new Date(t).toLocaleString([], {hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short'});
+function renderStats(s) {
+  const sameDay = new Date(s.high_t).toDateString() === new Date(T).toDateString();
+  const ht = sameDay ? new Date(s.high_t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : fullTime(s.high_t);
+  document.getElementById('stats').innerHTML =
+    `<span>Announced <b>${fullTime(T)}</b></span>` +
+    `<span>Pre <b>$${fmt(s.ref)}</b></span>` +
+    `<span>High <b class="${pctCls(s.high_pct)}">$${fmt(s.high)} (${s.high_pct >= 0 ? '+' : ''}${s.high_pct.toFixed(1)}%)</b> @ ${ht}</span>` +
+    `<span>Low <b class="${pctCls(s.low_pct)}">${s.low_pct >= 0 ? '+' : ''}${s.low_pct.toFixed(1)}%</b></span>` +
+    `<span>Now <b class="${pctCls(s.last_pct)}">$${fmt(s.last)} (${s.last_pct >= 0 ? '+' : ''}${s.last_pct.toFixed(1)}%)</b></span>`;
 }
 
 const ivBox = document.getElementById('ivs');
 Object.keys(IV_SEC).forEach(k => {
   const b = document.createElement('button');
   b.className = 'iv' + (k === iv ? ' on' : ''); b.textContent = k;
-  b.onclick = () => { iv = k; document.querySelectorAll('.iv').forEach(x => x.classList.toggle('on', x === b)); load(); };
+  b.onclick = () => { iv = k; document.querySelectorAll('.iv').forEach(x => x.classList.toggle('on', x === b)); load(); openStream(); };
   ivBox.appendChild(b);
 });
 
 // Tabs (only shown for multi-coin listings): live % vs each coin's pre-announcement price
+function setTab(i, p) {
+  const el = document.getElementById('tp' + i);
+  if (!el) return;
+  el.textContent = (p >= 0 ? '+' : '') + p.toFixed(1) + '%';
+  el.className = 'tp ' + pctCls(p);
+}
 async function tabPcts() {
   if (COINS.length < 2 || !T) return;
   await Promise.all(COINS.map(async (c, i) => {
     try {
-      const s = await pumpStats(c), el = document.getElementById('tp' + i);
-      if (s && el) {
-        const p = s.last_pct;
-        el.textContent = (p >= 0 ? '+' : '') + p.toFixed(1) + '%';
-        el.className = 'tp ' + pctCls(p);
-      }
+      const s = await pumpStats(c);
+      if (s && !(i === cur && c.view)) setTab(i, s.last_pct);   // the open tab follows the live price
     } catch (e) {}
   }));
 }
@@ -279,7 +361,9 @@ function selectCoin(i) {
   candles.setMarkers([]); candles.setData([]); volume.setData([]);
   document.getElementById('stats').innerHTML = '<span>Loading…</span>';
   firstTime = lastTime = 0; shownIv = '';
-  load(); stats();
+  price = freshAt = 0; wsTries = 0; showAge();
+  c.view = null;
+  load(); stats(); openStream();
 }
 
 if (COINS.length > 1) {
@@ -303,6 +387,14 @@ if (VALID) {
   setInterval(tick, 3000);
   setInterval(stats, 15000);
   setInterval(tabPcts, 15000);
+  setInterval(() => {
+    showAge();
+    // Connected but silent for 90s (e.g. after sleep): start over
+    if (ws && Date.now() - Math.max(wsAt, wsOpened) > 90000) openStream();
+  }, 1000);
+  setInterval(() => {   // Bybit drops connections that don't ping
+    if (ws && ws.readyState === 1 && EX === 'bybit') ws.send('{"op":"ping"}');
+  }, 20000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 } else {
   document.getElementById('err').textContent = 'Invalid chart link';
